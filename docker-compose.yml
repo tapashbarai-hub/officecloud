@@ -1,0 +1,153 @@
+services:
+  db:
+    image: mariadb:10.11
+    container_name: owncloud-db
+    restart: unless-stopped
+    command: --transaction-isolation=READ-COMMITTED --binlog-format=ROW
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?MARIADB_ROOT_PASSWORD is required}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-owncloud}
+      MARIADB_USER: ${MARIADB_USER:-owncloud}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?MARIADB_PASSWORD is required}
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - db_data:/var/lib/mysql
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: owncloud-redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  onlyoffice:
+    image: onlyoffice/documentserver:latest
+    container_name: owncloud-onlyoffice
+    restart: unless-stopped
+    environment:
+      JWT_ENABLED: "true"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      JWT_HEADER: AuthorizationJwt
+      JWT_IN_BODY: "true"
+      ALLOW_PRIVATE_IP_ADDRESS: "true"
+      ALLOW_META_IP_ADDRESS: ${ALLOW_META_IP_ADDRESS:-false}
+    volumes:
+      - onlyoffice_data:/var/www/onlyoffice/Data
+      - onlyoffice_logs:/var/log/onlyoffice
+      - onlyoffice_lib:/var/lib/onlyoffice
+      - onlyoffice_db:/var/lib/postgresql
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost/healthcheck | grep -q true || exit 1"]
+      start_period: 60s
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  owncloud:
+    build:
+      context: ./owncloud
+      dockerfile: Dockerfile
+      args:
+        OWNCLOUD_VERSION: ${OWNCLOUD_VERSION:-10.16}
+        ONLYOFFICE_APP_VERSION: ${ONLYOFFICE_APP_VERSION:-v10.0.0}
+    image: ${OWNCLOUD_IMAGE:-owncloud-onlyoffice:${OWNCLOUD_VERSION:-10.16}}
+    container_name: owncloud-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      OWNCLOUD_DOMAIN: ${PRIMARY_DOMAIN:-${CLOUDFLARE_DOMAIN:-localhost}}
+      OWNCLOUD_TRUSTED_DOMAINS: ${PRIMARY_DOMAIN:-${CLOUDFLARE_DOMAIN:-localhost}},${EXTRA_TRUSTED_DOMAIN:-localhost},proxy,localhost,127.0.0.1
+      OWNCLOUD_TRUSTED_PROXIES: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1
+      OWNCLOUD_ALLOW_ANY_DOMAIN: ${OWNCLOUD_ALLOW_ANY_DOMAIN:-true}
+      OWNCLOUD_ADMIN_USERNAME: ${OWNCLOUD_ADMIN_USERNAME:-admin}
+      OWNCLOUD_ADMIN_PASSWORD: ${OWNCLOUD_ADMIN_PASSWORD:?OWNCLOUD_ADMIN_PASSWORD is required}
+      OWNCLOUD_DB_TYPE: mysql
+      OWNCLOUD_DB_HOST: db
+      OWNCLOUD_DB_NAME: ${MARIADB_DATABASE:-owncloud}
+      OWNCLOUD_DB_USERNAME: ${MARIADB_USER:-owncloud}
+      OWNCLOUD_DB_PASSWORD: ${MARIADB_PASSWORD:?MARIADB_PASSWORD is required}
+      OWNCLOUD_MYSQL_UTF8MB4: "true"
+      OWNCLOUD_REDIS_ENABLED: "true"
+      OWNCLOUD_REDIS_HOST: redis
+      ONLYOFFICE_PUBLIC_URL: /ds-vpath/
+      ONLYOFFICE_INTERNAL_URL: http://onlyoffice/
+      ONLYOFFICE_STORAGE_URL: http://proxy/
+      ONLYOFFICE_JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      ONLYOFFICE_JWT_HEADER: AuthorizationJwt
+      ONLYOFFICE_VERIFY_PEER_OFF: ${ONLYOFFICE_VERIFY_PEER_OFF:-false}
+      ONLYOFFICE_FORCE_DEFAULT_FORMATS: ${ONLYOFFICE_FORCE_DEFAULT_FORMATS:-true}
+      ONLYOFFICE_SAME_TAB: ${ONLYOFFICE_SAME_TAB:-false}
+    volumes:
+      - owncloud_data:/mnt/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/status.php | grep -q '\"installed\":true' || exit 1"]
+      start_period: 60s
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  proxy:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    image: ${PROXY_IMAGE:-owncloud-onlyoffice-proxy:${OWNCLOUD_VERSION:-10.16}}
+    container_name: owncloud-proxy
+    restart: unless-stopped
+    depends_on:
+      owncloud:
+        condition: service_started
+      onlyoffice:
+        condition: service_started
+    ports:
+      - "${BIND_IP:-0.0.0.0}:${APP_PORT:-8080}:80"
+    networks:
+      - internal
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: owncloud-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      - proxy
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  db_data:
+  redis_data:
+  owncloud_data:
+  onlyoffice_data:
+  onlyoffice_logs:
+  onlyoffice_lib:
+  onlyoffice_db:
